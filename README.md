@@ -61,6 +61,25 @@ refused before anything is written.
 
 ## 2. Installation
 
+### From the package repository
+
+Add to `/etc/pacman.conf`:
+
+```ini
+[couch250]
+SigLevel = Optional TrustAll
+Server = https://zoonosis.github.io/couch250/x86_64
+```
+
+Then install and update with:
+
+```sh
+sudo pacman -Syu couch250   # first install
+sudo pacman -Syu           # updates from now on
+```
+
+### From source
+
 ```sh
 git clone <this repository> couch250
 cd couch250
