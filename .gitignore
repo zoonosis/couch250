@@ -33,3 +33,5 @@ backup/
 .env.*
 *.pem
 *.key
+
+!docs/x86_64/*.pkg.tar.zst
