@@ -1,0 +1,1269 @@
+#!/usr/bin/python3 -I
+"""couch250 privileged helper.
+
+Stdlib only. Isolated interpreter (``-I``) so no user site-packages or
+``PYTHONPATH`` can influence the privileged code path.
+"""
+
+import errno
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+LOCAL_LIB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INSTALLED_LIB = "/usr/lib/couch250"
+
+LIB_DIR = ""
+for candidate in (LOCAL_LIB, INSTALLED_LIB):
+    if os.path.isdir(os.path.join(candidate, "common")):
+        LIB_DIR = candidate
+        break
+if not LIB_DIR:
+    if os.geteuid() == 0:
+        sys.stderr.write("couch250: %s/common is missing\n" % INSTALLED_LIB)
+        sys.exit(1)
+    LIB_DIR = LOCAL_LIB
+
+sys.path.insert(0, LIB_DIR)
+
+from common import profiles as profiles_mod  # noqa: E402
+from common import status as status_mod  # noqa: E402
+from common import toml_write as toml_write_mod  # noqa: E402
+
+GRUB_MKCONFIG = "/usr/bin/grub-mkconfig"
+GRUB_SCRIPT_CHECK = "/usr/bin/grub-script-check"
+SYSCTL_BIN = "/usr/bin/sysctl"
+UDEVADM_BIN = "/usr/bin/udevadm"
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
+LOGGER_BIN = "/usr/bin/logger"
+BTRFS_BIN = shutil.which("btrfs") or "/usr/bin/btrfs"
+FALLOCATE_BIN = shutil.which("fallocate") or "/usr/bin/fallocate"
+DD_BIN = shutil.which("dd") or "/usr/bin/dd"
+MKSWAP_BIN = shutil.which("mkswap") or "/usr/bin/mkswap"
+SWAPON_BIN = shutil.which("swapon") or "/usr/bin/swapon"
+SWAPOFF_BIN = shutil.which("swapoff") or "/usr/bin/swapoff"
+STAT_BIN = shutil.which("stat") or "/usr/bin/stat"
+
+FSTAB_BEGIN = "# BEGIN couch250 disk swap"
+FSTAB_END = "# END couch250 disk swap"
+
+MANAGED_FILES = (
+    "grub_dropin",
+    "zram_dropin",
+    "sysctl_dropin",
+    "udev_dropin",
+    "sysctl_fallback_service",
+)
+
+MAX_PROFILE_BYTES = 64 * 1024
+
+
+class HelperError(Exception):
+    """Fatal error that aborts the current command."""
+
+
+def log(message: str) -> None:
+    sys.stderr.write("couch250: %s\n" % message)
+    sys.stderr.flush()
+    try:
+        subprocess.run(
+            [LOGGER_BIN, "-t", "couch250", "--", message],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def write_atomic(path: str, data: bytes, mode: int = 0o644) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory or ".", prefix=".couch250-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), mode)
+        os.replace(tmp, path)
+        tmp = ""
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+    if directory:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def remove_if_exists(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def run(cmd: List[str], *, check: bool = True, capture: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
+    log("run: " + " ".join(cmd))
+    try:
+        result = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=capture,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HelperError(f"failed to run {' '.join(cmd)}: {exc}") from exc
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise HelperError(f"{' '.join(cmd)} failed ({result.returncode}): {detail[:500]}")
+    return result
+
+
+class FileLock:
+    """Exclusive lock around mutating operations."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._fd: Optional[int] = None
+
+    def __enter__(self) -> "FileLock":
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(self._fd)
+            self._fd = None
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise HelperError("another couch250 operation is in progress") from exc
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise HelperError("this command must run as root")
+
+
+def managed_paths(paths: status_mod.Paths) -> Dict[str, str]:
+    return {
+        "grub_dropin": paths.grub_dropin,
+        "zram_dropin": paths.zram_dropin,
+        "sysctl_dropin": paths.sysctl_dropin,
+        "udev_dropin": paths.udev_dropin,
+        "sysctl_fallback_service": paths.sysctl_fallback_service,
+    }
+
+
+def resolve_profile(profile_id: str, paths: status_mod.Paths) -> profiles_mod.Profile:
+    try:
+        profiles_mod.validate_id(profile_id)
+    except profiles_mod.ProfileError as exc:
+        raise HelperError(str(exc)) from exc
+    if profile_id in profiles_mod.BUILTIN_IDS:
+        path = os.path.join(paths.builtin_profiles_dir, f"{profile_id}.toml")
+    else:
+        path = os.path.join(paths.custom_profiles_dir, f"{profile_id}.toml")
+    if os.path.islink(path):
+        raise HelperError("profile files must not be symlinks")
+    if not os.path.isfile(path):
+        raise HelperError(f"unknown profile: {profile_id}")
+    try:
+        return profiles_mod.load_profile_file(path)
+    except profiles_mod.ProfileError as exc:
+        raise HelperError(f"invalid profile {profile_id}: {exc}") from exc
+
+
+def load_profile_from_stdin() -> profiles_mod.Profile:
+    raw = sys.stdin.buffer.read(MAX_PROFILE_BYTES + 1)
+    if len(raw) > MAX_PROFILE_BYTES:
+        raise HelperError("profile is larger than 64 KiB")
+    if not raw.strip():
+        raise HelperError("no profile data received on stdin")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HelperError("profile must be valid UTF-8") from exc
+    try:
+        return profiles_mod.parse_profile_toml(text)
+    except profiles_mod.ProfileError as exc:
+        raise HelperError(str(exc)) from exc
+
+
+def backup_dir_for(paths: status_mod.Paths) -> str:
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    return os.path.join(paths.backups_dir, timestamp)
+
+
+def create_backup(
+    paths: status_mod.Paths,
+    live: status_mod.LiveState,
+    profile_id: Optional[str],
+) -> Tuple[str, Dict[str, Any]]:
+    directory = backup_dir_for(paths)
+    suffix = 1
+    while os.path.exists(directory):
+        directory = backup_dir_for(paths) + f"-{suffix}"
+        suffix += 1
+    files_dir = os.path.join(directory, "files")
+    os.makedirs(files_dir, exist_ok=True)
+    os.chmod(directory, 0o755)
+    os.chmod(files_dir, 0o755)
+
+    managed = managed_paths(paths)
+    files_map: Dict[str, Dict[str, Any]] = {}
+    for key, path in managed.items():
+        entry: Dict[str, Any] = {"path": path, "present": False, "copy": None}
+        if os.path.isfile(path) and not os.path.islink(path):
+            copy_name = key + os.path.splitext(path)[1]
+            copy_path = os.path.join(files_dir, copy_name)
+            shutil.copy2(path, copy_path)
+            os.chmod(copy_path, 0o644)
+            entry["present"] = True
+            entry["copy"] = copy_name
+        files_map[key] = entry
+
+    grub_cfg_present = os.path.isfile(paths.grub_cfg)
+    if grub_cfg_present:
+        shutil.copy2(paths.grub_cfg, os.path.join(directory, "grub.cfg"))
+        os.chmod(os.path.join(directory, "grub.cfg"), 0o644)
+
+    state_present = os.path.isfile(paths.state_file)
+    if state_present:
+        shutil.copy2(paths.state_file, os.path.join(directory, "state.json"))
+        os.chmod(os.path.join(directory, "state.json"), 0o644)
+
+    fstab_present = os.path.isfile(paths.fstab)
+    if fstab_present:
+        shutil.copy2(paths.fstab, os.path.join(directory, "fstab"))
+        os.chmod(os.path.join(directory, "fstab"), 0o644)
+
+    backup = {
+        "profile": profile_id,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "uma_mb": live.uma_mb,
+        "live": {
+            "uma_mb": live.uma_mb,
+            "swappiness": live.swappiness,
+            "compaction_proactiveness": live.compaction_proactiveness,
+            "watermark_scale_factor": live.watermark_scale_factor,
+            "ttm_pages_limit": live.ttm_pages_limit,
+            "ttm_page_pool_size": live.ttm_page_pool_size,
+            "zram_bytes": live.zram_bytes,
+            "zram_active": live.zram_active,
+            "kernel_cmdline": dict(live.kernel_cmdline),
+        },
+        "files": files_map,
+        "grub_cfg_present": grub_cfg_present,
+        "state_present": state_present,
+        "fstab_present": fstab_present,
+    }
+    write_atomic(
+        os.path.join(directory, "backup.json"),
+        json.dumps(backup, indent=2, sort_keys=True).encode("utf-8"),
+    )
+    return directory, backup
+
+
+def restore_backup_files(paths: status_mod.Paths, backup: Dict[str, Any], backup_dir: str) -> None:
+    managed = managed_paths(paths)
+    files_map = backup.get("files") or {}
+    files_dir = os.path.join(backup_dir, "files")
+    for key, path in managed.items():
+        entry = files_map.get(key) or {}
+        if entry.get("present") and entry.get("copy"):
+            source = os.path.join(files_dir, entry["copy"])
+            if os.path.isfile(source):
+                shutil.copy2(source, path)
+                os.chmod(path, 0o644)
+                continue
+        remove_if_exists(path)
+
+    if backup.get("fstab_present"):
+        source = os.path.join(backup_dir, "fstab")
+        if os.path.isfile(source):
+            shutil.copy2(source, paths.fstab)
+            os.chmod(paths.fstab, 0o644)
+
+
+def restore_live_sysctls(backup: Dict[str, Any]) -> None:
+    live = backup.get("live") or {}
+    mapping = {
+        "vm.swappiness": live.get("swappiness"),
+        "vm.compaction_proactiveness": live.get("compaction_proactiveness"),
+        "vm.watermark_scale_factor": live.get("watermark_scale_factor"),
+    }
+    for key, value in mapping.items():
+        if value is None:
+            continue
+        run([SYSCTL_BIN, "-w", f"{key}={int(value)}"], check=False)
+    zram_sysctl = "/sys/block/zram0"
+    if os.path.exists(zram_sysctl):
+        run([UDEVADM_BIN, "trigger", "--action=change", zram_sysctl], check=False)
+
+
+def write_state(paths: status_mod.Paths, state: Dict[str, Any]) -> None:
+    write_atomic(
+        paths.state_file,
+        (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
+def expected_grub_dropin(profile: profiles_mod.Profile) -> str:
+    return toml_write_mod.dump_grub_dropin(
+        profile.kernel_params, zram=profile.zram, zswap=profile.zswap
+    )
+
+
+def expected_zram_dropin(profile: profiles_mod.Profile) -> str:
+    return toml_write_mod.dump_zram_dropin(profile.zram)
+
+
+def expected_sysctl_dropin(profile: profiles_mod.Profile) -> str:
+    return toml_write_mod.dump_sysctl_dropin(
+        {
+            "swappiness": profile.swappiness,
+            "compaction_proactiveness": profile.compaction_proactiveness,
+            "watermark_scale_factor": profile.watermark_scale_factor,
+        }
+    )
+
+
+def expected_udev_rule(profile: profiles_mod.Profile) -> str:
+    return toml_write_mod.dump_udev_rule(profile.swappiness)
+
+
+def grub_params_ok(profile: profiles_mod.Profile, paths: status_mod.Paths) -> Tuple[bool, str]:
+    text = status_mod.read_text(paths.grub_cfg)
+    if not text:
+        return False, f"cannot read {paths.grub_cfg}"
+    entries = status_mod.parse_grub_entries(text)
+    default = status_mod.parse_grub_default(status_mod.read_text(paths.grub_default))
+    targets = status_mod.select_validation_entries(entries, default)
+    if not targets:
+        return False, "no local boot entries found in grub.cfg"
+    for entry in targets:
+        params = status_mod.entry_params(entry)
+        for key, wanted in status_mod.expected_cmdline_params(profile).items():
+            found = params.get(key)
+            if wanted is None:
+                if found is not None:
+                    return False, (
+                        "entry '%s' still carries %s=%s" % (entry.get("title"), key, found)
+                    )
+            elif found != wanted:
+                return False, (
+                    "entry '%s' is missing %s=%s" % (entry.get("title"), key, wanted)
+                )
+    return True, "%d boot entry/entries verified" % len(targets)
+
+
+def conflict_scan(paths: status_mod.Paths) -> List[str]:
+    """Collect every conflicting configuration that blocks a profile switch."""
+
+    conflicts = list(status_mod.grub_conflicts(paths))
+    conflicts += status_mod.sysctl_conflicts(paths)
+    conflicts += status_mod.zram_generator_conflicts(paths)
+    conflicts += status_mod.udev_conflicts(paths)
+    return conflicts
+
+
+def _is_swap_entry(line: str, swapfile: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    fields = stripped.split()
+    return len(fields) >= 3 and fields[0] == swapfile and fields[2] == "swap"
+
+
+def _fstab_without_swap(text: str, swapfile: str) -> str:
+    lines: List[str] = []
+    in_block = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == FSTAB_BEGIN:
+            in_block = True
+            continue
+        if stripped == FSTAB_END:
+            in_block = False
+            continue
+        if in_block:
+            continue
+        if _is_swap_entry(line, swapfile):
+            continue
+        lines.append(line)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def update_fstab_swap(paths: status_mod.Paths, enabled: bool) -> None:
+    swapfile = status_mod.DISK_SWAP_PATH
+    text = status_mod.read_text(paths.fstab)
+    if text is None:
+        if not enabled:
+            return
+        text = ""
+    base = _fstab_without_swap(text, swapfile)
+    if enabled:
+        block = "%s\n%s none swap defaults 0 0\n%s" % (FSTAB_BEGIN, swapfile, FSTAB_END)
+        base = (base.rstrip() + "\n\n" + block) if base.strip() else block
+    if base == text:
+        return
+    write_atomic(paths.fstab, (base + "\n").encode("utf-8"))
+
+
+def create_swapfile(path: str, size_bytes: int) -> None:
+    directory = os.path.dirname(path) or "/"
+    os.makedirs(directory, exist_ok=True)
+    remove_if_exists(path)
+    fstype = ""
+    result = run([STAT_BIN, "-f", "-c", "%T", directory], check=False)
+    if result.returncode == 0:
+        fstype = (result.stdout or "").strip()
+    created = False
+    if fstype == "btrfs" and os.path.isfile(BTRFS_BIN):
+        result = run(
+            [BTRFS_BIN, "filesystem", "mkswapfile", "--size", "%dM" % (size_bytes // (1024 * 1024)), path],
+            check=False,
+        )
+        created = result.returncode == 0 and os.path.isfile(path)
+    if not created:
+        result = run([FALLOCATE_BIN, "-l", str(int(size_bytes)), path], check=False)
+        if result.returncode != 0 or not os.path.isfile(path):
+            remove_if_exists(path)
+            run(
+                [
+                    DD_BIN,
+                    "if=/dev/zero",
+                    "of=" + path,
+                    "bs=1M",
+                    "count=%d" % (size_bytes // (1024 * 1024)),
+                    "status=none",
+                ]
+            )
+        run([MKSWAP_BIN, path])
+    os.chmod(path, 0o600)
+
+
+def ensure_swapfile(path: str, size_mb: int, active: bool) -> None:
+    size_bytes = size_mb * 1024 * 1024
+    try:
+        current = os.path.getsize(path)
+    except OSError:
+        current = -1
+    if current == size_bytes:
+        if active:
+            return
+        result = run([SWAPON_BIN, path], check=False)
+        if result.returncode == 0:
+            return
+        log("swapon failed, reformatting the swapfile")
+        result = run([MKSWAP_BIN, path], check=False)
+        if result.returncode != 0:
+            create_swapfile(path, size_bytes)
+        run([SWAPON_BIN, path])
+        return
+    if active:
+        run([SWAPOFF_BIN, path])
+    create_swapfile(path, size_bytes)
+    run([SWAPON_BIN, path])
+
+
+def apply_disk_swap(paths: status_mod.Paths, profile: profiles_mod.Profile) -> None:
+    config = profile.disk_swap or {}
+    wanted = bool(config.get("enabled"))
+    size_mb = int(config.get("size_mb", profiles_mod.DEFAULT_DISK_SWAP_SIZE_MB))
+    swapfile = status_mod.DISK_SWAP_PATH
+
+    active = swapfile in status_mod.read_active_swaps()
+    if not wanted:
+        if active:
+            run([SWAPOFF_BIN, swapfile])
+        update_fstab_swap(paths, False)
+        return
+
+    ensure_swapfile(swapfile, size_mb, active)
+    update_fstab_swap(paths, True)
+    if swapfile not in status_mod.read_active_swaps():
+        run([SWAPON_BIN, swapfile])
+
+
+def reconcile_swap_from_fstab(paths: status_mod.Paths) -> None:
+    swapfile = status_mod.DISK_SWAP_PATH
+    active = swapfile in status_mod.read_active_swaps()
+    in_fstab = status_mod.fstab_swapfile_present(paths)
+    if in_fstab and not active:
+        result = run([SWAPON_BIN, swapfile], check=False)
+        if result.returncode != 0:
+            log("could not re-enable the swapfile after restore")
+    elif active and not in_fstab:
+        run([SWAPOFF_BIN, swapfile], check=False)
+
+
+def apply_profile(
+    profile_id: str,
+    *,
+    reboot: bool = False,
+    force: bool = False,
+    reapply: bool = False,
+    paths: Optional[status_mod.Paths] = None,
+) -> int:
+    require_root()
+    paths = paths or status_mod.Paths.default()
+    profile = resolve_profile(profile_id, paths)
+
+    memcfg = status_mod.resolve_bc250memcfg()
+    if not memcfg:
+        raise HelperError(
+            "bc250memcfg not found (expected /usr/bin/bc250memcfg or /usr/local/bin/bc250memcfg)"
+        )
+
+    with FileLock(paths.lock_file):
+        live = status_mod.collect_live(paths)
+        components = status_mod.match_profile(profile, live)
+        dropins_ok = all(
+            check
+            for check, _ in (
+                status_mod.grub_dropin_matches(profile, paths),
+                status_mod.zram_dropin_matches(profile, paths),
+                status_mod.sysctl_dropin_matches(profile, paths),
+                status_mod.udev_dropin_matches(profile, paths),
+            )
+        ) and status_mod.fstab_swap_matches(profile, paths)
+        if all(components.values()) and dropins_ok and not reapply:
+            print("already-active")
+            return 0
+
+        if not force:
+            running = status_mod.scan_running_apps()
+            if running:
+                names = ", ".join(sorted({item["name"] for item in running}))
+                raise HelperError(
+                    "refusing to change memory layout while these are running: %s "
+                    "(close them or re-run with --force)" % names
+                )
+
+        conflicts = conflict_scan(paths)
+        if conflicts:
+            raise HelperError(
+                "conflicting configuration found, resolve it first:\n  " + "\n  ".join(conflicts)
+            )
+
+        backup_dir, backup = create_backup(paths, live, profile_id)
+        log("backup written to %s" % backup_dir)
+
+        try:
+            apply_profile_files(paths, profile, memcfg)
+        except Exception as exc:  # noqa: BLE001 - rollback on any failure
+            log("apply failed (%s), rolling back" % exc)
+            rollback(paths, backup, backup_dir, memcfg)
+            raise HelperError("apply failed and was rolled back: %s" % exc) from exc
+
+        live_after = status_mod.collect_live(paths)
+        pending = not status_mod.profile_is_active(profile, live_after)
+
+        state = status_mod.load_state(paths)
+        previous = state.get("profile")
+        new_state = {
+            "profile": profile_id,
+            "pending_profile": profile_id if pending else None,
+            "previous_profile": previous,
+            "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "applied_boot_id": live_after.boot_id,
+            "backup_dir": backup_dir,
+            "pending_reboot": pending,
+            "label": profile.label,
+        }
+        write_state(paths, new_state)
+
+        if pending:
+            print("applied: %s (reboot required)" % profile_id)
+        else:
+            print("applied: %s" % profile_id)
+
+        if reboot:
+            print("rebooting")
+            run([SYSTEMCTL_BIN, "reboot"], check=False)
+        return 0
+
+
+def apply_profile_files(
+    paths: status_mod.Paths,
+    profile: profiles_mod.Profile,
+    memcfg: str,
+) -> None:
+    grub_body = expected_grub_dropin(profile)
+    if grub_body:
+        write_atomic(paths.grub_dropin, grub_body.encode("utf-8"))
+    else:
+        remove_if_exists(paths.grub_dropin)
+
+    zram_body = expected_zram_dropin(profile)
+    if zram_body:
+        write_atomic(paths.zram_dropin, zram_body.encode("utf-8"))
+    else:
+        remove_if_exists(paths.zram_dropin)
+
+    write_atomic(paths.sysctl_dropin, expected_sysctl_dropin(profile).encode("utf-8"))
+    write_atomic(paths.udev_dropin, expected_udev_rule(profile).encode("utf-8"))
+
+    apply_disk_swap(paths, profile)
+
+    run([UDEVADM_BIN, "control", "--reload-rules"], check=False)
+    run([SYSTEMCTL_BIN, "daemon-reload"], check=False)
+
+    result = run([memcfg, "UMA_SIZE", str(int(profile.uma_mb))], check=False)
+    current = status_mod.read_bc250memcfg_uma(memcfg)
+    if current is None or current != int(profile.uma_mb):
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        raise HelperError(
+            "bc250memcfg did not apply UMA_SIZE=%d (current: %s) %s"
+            % (profile.uma_mb, current, output[:200])
+        )
+
+    run([GRUB_MKCONFIG, "-o", paths.grub_cfg])
+    run([GRUB_SCRIPT_CHECK, paths.grub_cfg])
+    ok, detail = grub_params_ok(profile, paths)
+    if not ok:
+        raise HelperError("grub.cfg verification failed: %s" % detail)
+
+    run([SYSCTL_BIN, "--system"], check=False)
+    restore_sysctl_values(profile, paths)
+
+
+def restore_sysctl_values(profile: profiles_mod.Profile, paths: status_mod.Paths) -> None:
+    for key, value in (
+        ("vm.swappiness", profile.swappiness),
+        ("vm.compaction_proactiveness", profile.compaction_proactiveness),
+        ("vm.watermark_scale_factor", profile.watermark_scale_factor),
+    ):
+        run([SYSCTL_BIN, "-w", f"{key}={int(value)}"], check=False)
+
+
+def rollback(
+    paths: status_mod.Paths,
+    backup: Dict[str, Any],
+    backup_dir: str,
+    memcfg: str,
+) -> None:
+    restore_backup_files(paths, backup, backup_dir)
+    reconcile_swap_from_fstab(paths)
+    if backup.get("state_present"):
+        source = os.path.join(backup_dir, "state.json")
+        if os.path.isfile(source):
+            shutil.copy2(source, paths.state_file)
+            os.chmod(paths.state_file, 0o644)
+    else:
+        remove_if_exists(paths.state_file)
+
+    uma = backup.get("uma_mb")
+    if uma:
+        run([memcfg, "UMA_SIZE", str(int(uma))], check=False)
+
+    run([GRUB_MKCONFIG, "-o", paths.grub_cfg], check=False)
+    run([UDEVADM_BIN, "control", "--reload-rules"], check=False)
+    run([SYSTEMCTL_BIN, "daemon-reload"], check=False)
+    run([SYSCTL_BIN, "--system"], check=False)
+
+    files_map = backup.get("files") or {}
+    sysctl_entry = files_map.get("sysctl_dropin") or {}
+    if not sysctl_entry.get("present"):
+        restore_live_sysctls(backup)
+
+
+def restore_backup(*, reboot: bool = False, paths: Optional[status_mod.Paths] = None) -> int:
+    require_root()
+    paths = paths or status_mod.Paths.default()
+    state = status_mod.load_state(paths)
+    backup_dir = state.get("backup_dir")
+    if not isinstance(backup_dir, str) or not backup_dir:
+        raise HelperError("no backup recorded in state.json; run 'apply gaming' instead")
+    backups_root = os.path.realpath(paths.backups_dir)
+    target = os.path.realpath(backup_dir)
+    if os.path.dirname(target) != backups_root:
+        raise HelperError("backup_dir is not a direct child of %s" % paths.backups_dir)
+    if os.path.islink(backup_dir):
+        raise HelperError("backup_dir must not be a symlink")
+    backup_json = os.path.join(target, "backup.json")
+    if not os.path.isfile(backup_json):
+        raise HelperError("backup.json is missing in %s" % target)
+    if not os.path.isfile(os.path.join(target, "grub.cfg")):
+        raise HelperError("backup grub.cfg is missing in %s" % target)
+    try:
+        with open(backup_json, "r", encoding="utf-8") as handle:
+            backup = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise HelperError("cannot read %s: %s" % (backup_json, exc)) from exc
+    if not isinstance(backup, dict):
+        raise HelperError("invalid backup.json")
+
+    memcfg = status_mod.resolve_bc250memcfg()
+    if not memcfg:
+        raise HelperError("bc250memcfg not found")
+
+    with FileLock(paths.lock_file):
+        restore_backup_files(paths, backup, target)
+        reconcile_swap_from_fstab(paths)
+        uma = backup.get("uma_mb")
+        if uma:
+            run([memcfg, "UMA_SIZE", str(int(uma))], check=False)
+        run([GRUB_MKCONFIG, "-o", paths.grub_cfg])
+        run([GRUB_SCRIPT_CHECK, paths.grub_cfg])
+        run([UDEVADM_BIN, "control", "--reload-rules"], check=False)
+        run([SYSTEMCTL_BIN, "daemon-reload"], check=False)
+        run([SYSCTL_BIN, "--system"], check=False)
+        files_map = backup.get("files") or {}
+        sysctl_entry = files_map.get("sysctl_dropin") or {}
+        if not sysctl_entry.get("present"):
+            restore_live_sysctls(backup)
+
+        live = status_mod.collect_live(paths)
+        restored_id = backup.get("profile")
+        restored_profile = None
+        if isinstance(restored_id, str):
+            try:
+                restored_profile = resolve_profile(restored_id, paths)
+            except HelperError:
+                restored_profile = None
+        pending = bool(restored_profile) and not status_mod.profile_is_active(restored_profile, live)
+        new_state = {
+            "profile": restored_id,
+            "pending_profile": restored_id if pending else None,
+            "previous_profile": state.get("profile"),
+            "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "applied_boot_id": live.boot_id,
+            "backup_dir": target,
+            "pending_reboot": pending,
+        }
+        write_state(paths, new_state)
+
+    print("restored: %s" % (restored_id or "previous state"))
+    if reboot:
+        print("rebooting")
+        run([SYSTEMCTL_BIN, "reboot"], check=False)
+    return 0
+
+
+def install_profile(*, replace: bool = False, paths: Optional[status_mod.Paths] = None) -> int:
+    require_root()
+    paths = paths or status_mod.Paths.default()
+    profile = load_profile_from_stdin()
+    if profile.id in profiles_mod.BUILTIN_IDS:
+        raise HelperError("'%s' is a reserved built-in profile id" % profile.id)
+    try:
+        profiles_mod.validate_id(profile.id, allow_builtin=False)
+    except profiles_mod.ProfileError as exc:
+        raise HelperError(str(exc)) from exc
+
+    os.makedirs(paths.custom_profiles_dir, exist_ok=True)
+    os.chmod(paths.custom_profiles_dir, 0o755)
+    target = os.path.join(paths.custom_profiles_dir, f"{profile.id}.toml")
+    if os.path.islink(target):
+        raise HelperError("refusing to overwrite a symlinked profile")
+    if os.path.exists(target) and not replace:
+        raise HelperError("profile '%s' already exists (use --replace)" % profile.id)
+
+    body = profiles_mod.profile_to_toml(profile)
+    try:
+        profiles_mod.parse_profile_toml(body, expect_id=profile.id)
+    except profiles_mod.ProfileError as exc:
+        raise HelperError("generated profile does not round-trip: %s" % exc) from exc
+    write_atomic(target, body.encode("utf-8"))
+    print("installed profile: %s" % profile.id)
+    return 0
+
+
+def delete_profile(profile_id: str, paths: Optional[status_mod.Paths] = None) -> int:
+    require_root()
+    paths = paths or status_mod.Paths.default()
+    try:
+        profiles_mod.validate_id(profile_id, allow_builtin=False)
+    except profiles_mod.ProfileError as exc:
+        raise HelperError(str(exc)) from exc
+    target = os.path.join(paths.custom_profiles_dir, f"{profile_id}.toml")
+    if os.path.islink(target):
+        raise HelperError("refusing to delete a symlinked profile")
+    if not os.path.isfile(target):
+        raise HelperError("no such custom profile: %s" % profile_id)
+    os.unlink(target)
+    state = status_mod.load_state(paths)
+    if state.get("profile") == profile_id:
+        print(
+            "deleted profile: %s (it was active; live values are unchanged until you apply "
+            "another profile)" % profile_id
+        )
+    else:
+        print("deleted profile: %s" % profile_id)
+    return 0
+
+
+def reboot_system() -> int:
+    require_root()
+    run([SYSTEMCTL_BIN, "reboot"], check=False)
+    return 0
+
+
+def poweroff_system() -> int:
+    require_root()
+    run([SYSTEMCTL_BIN, "poweroff"], check=False)
+    return 0
+
+
+def selftest(paths: Optional[status_mod.Paths] = None) -> int:
+    """Internal consistency checks; exits non-zero on the first failure."""
+
+    paths = paths or status_mod.Paths.default()
+    failures = 0
+
+    def check(name: str, condition: bool, detail: str = "") -> None:
+        nonlocal failures
+        if condition:
+            print("PASS %s" % name)
+        else:
+            failures += 1
+            print("FAIL %s%s" % (name, (": " + detail) if detail else ""))
+
+    try:
+        base = {
+            "id": "selftest",
+            "label": "selftest",
+            "description": "",
+            "uma_mb": 8192,
+            "kernel_params": {"ttm.pages_limit": 1024},
+            "zram": {"mode": "percent", "percent": 50, "cap_mb": 0},
+            "swappiness": 150,
+            "compaction_proactiveness": 0,
+            "watermark_scale_factor": 10,
+        }
+        profiles_mod.validate_profile(base)
+        check("profile.validate.baseline", True)
+    except Exception as exc:  # noqa: BLE001
+        check("profile.validate.baseline", False, str(exc))
+
+    for name, mutate in (
+        ("uma_2048", lambda d: d.update({"uma_mb": 2048})),
+        ("uma_bool", lambda d: d.update({"uma_mb": True})),
+        ("bad_param", lambda d: d["kernel_params"].update({"ttm.nope": 1})),
+        ("param_range", lambda d: d["kernel_params"].update({"ttm.pages_limit": 0})),
+        (
+            "cc_write_mode_range",
+            lambda d: d["kernel_params"].update({"amdgpu.bc250_cc_write_mode": 4}),
+        ),
+        ("bad_id", lambda d: d.update({"id": "Bad ID"})),
+        ("bad_zram", lambda d: d.update({"zram": {"mode": "nope"}})),
+        ("bad_swappiness", lambda d: d.update({"swappiness": 201})),
+        ("unknown_field", lambda d: d.update({"nope": 1})),
+    ):
+        data = dict(base)
+        data["kernel_params"] = dict(base["kernel_params"])
+        data["zram"] = dict(base["zram"])
+        mutate(data)
+        try:
+            profiles_mod.validate_profile(data)
+            check("profile.reject." + name, False, "validation unexpectedly passed")
+        except profiles_mod.ProfileError:
+            check("profile.reject." + name, True)
+
+    try:
+        accepted = profiles_mod.validate_profile(
+            {
+                "id": "none-zram",
+                "label": "",
+                "description": "",
+                "uma_mb": 512,
+                "kernel_params": {},
+                "zram": {"mode": "none"},
+                "zswap": {
+                    "enabled": 1,
+                    "compressor": "zstd",
+                    "max_pool_percent": 25,
+                    "shrinker_enabled": 1,
+                },
+                "swappiness": 100,
+                "compaction_proactiveness": 100,
+                "watermark_scale_factor": 1000,
+            }
+        )
+        check(
+            "profile.accept.zram_none_zswap",
+            accepted.zram == {"mode": "none"} and accepted.zswap.get("enabled") == 1,
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("profile.accept.zram_none_zswap", False, str(exc))
+
+    for name, zswap in (
+        ("enabled", {"enabled": 2}),
+        ("compressor", {"enabled": 1, "compressor": "bogus"}),
+        ("max_pool", {"enabled": 1, "max_pool_percent": 0}),
+        ("extra", {"enabled": 1, "nope": 1}),
+    ):
+        data = dict(base)
+        data["kernel_params"] = dict(base["kernel_params"])
+        data["zram"] = dict(base["zram"])
+        data["zswap"] = zswap
+        try:
+            profiles_mod.validate_profile(data)
+            check("profile.reject.zswap_" + name, False, "validation unexpectedly passed")
+        except profiles_mod.ProfileError:
+            check("profile.reject.zswap_" + name, True)
+
+    try:
+        profiles_mod.validate_id("gaming", allow_builtin=False)
+        check("profile.reject.builtin_id", False, "reserved id was accepted")
+    except profiles_mod.ProfileError:
+        check("profile.reject.builtin_id", True)
+
+    try:
+        body = toml_write_mod.dump_profile(
+            {
+                "id": "round-trip",
+                "label": 'quote " backslash \\ tab\t newline\n',
+                "description": "ctrl\x01char",
+                "uma_mb": 512,
+                "kernel_params": {"ttm.pages_limit": 2097152},
+                "zram": {"mode": "fixed", "mb": 4096},
+                "swappiness": 10,
+                "compaction_proactiveness": 100,
+                "watermark_scale_factor": 1000,
+            }
+        )
+        parsed = profiles_mod.parse_profile_toml(body, expect_id="round-trip")
+        check(
+            "toml.round_trip",
+            parsed.label == 'quote " backslash \\ tab\t newline\n'
+            and parsed.description == "ctrl\x01char"
+            and parsed.uma_mb == 512,
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("toml.round_trip", False, str(exc))
+
+    try:
+        body = toml_write_mod.dump_profile(
+            {
+                "id": "zswap-round-trip",
+                "label": "ps5",
+                "description": "",
+                "uma_mb": 512,
+                "kernel_params": {"ttm.pages_limit": 3670016},
+                "zram": {"mode": "none"},
+                "zswap": {
+                    "enabled": 1,
+                    "compressor": "zstd",
+                    "max_pool_percent": 25,
+                    "shrinker_enabled": 1,
+                },
+                "swappiness": 100,
+                "compaction_proactiveness": 100,
+                "watermark_scale_factor": 1000,
+            }
+        )
+        parsed = profiles_mod.parse_profile_toml(body, expect_id="zswap-round-trip")
+        check(
+            "toml.zswap_round_trip",
+            parsed.zram == {"mode": "none"}
+            and parsed.zswap
+            == {
+                "enabled": 1,
+                "compressor": "zstd",
+                "max_pool_percent": 25,
+                "shrinker_enabled": 1,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("toml.zswap_round_trip", False, str(exc))
+
+    try:
+        body = toml_write_mod.dump_profile(
+            {
+                "id": "disk-swap-round-trip",
+                "label": "ps5",
+                "description": "",
+                "uma_mb": 512,
+                "kernel_params": {},
+                "zram": {"mode": "none"},
+                "swappiness": 100,
+                "compaction_proactiveness": 100,
+                "watermark_scale_factor": 10,
+                "disk_swap": {"enabled": True, "size_mb": 16384},
+            }
+        )
+        parsed = profiles_mod.parse_profile_toml(body, expect_id="disk-swap-round-trip")
+        check(
+            "toml.disk_swap_round_trip",
+            parsed.disk_swap == {"enabled": True, "size_mb": 16384},
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("toml.disk_swap_round_trip", False, str(exc))
+
+    for name, disk_swap in (
+        ("enabled_type", {"enabled": "yes"}),
+        ("size_range", {"enabled": True, "size_mb": 1}),
+        ("extra", {"enabled": True, "nope": 1}),
+    ):
+        data = dict(base)
+        data["kernel_params"] = dict(base["kernel_params"])
+        data["zram"] = dict(base["zram"])
+        data["disk_swap"] = disk_swap
+        try:
+            profiles_mod.validate_profile(data)
+            check("profile.reject.disk_swap_" + name, False, "validation unexpectedly passed")
+        except profiles_mod.ProfileError:
+            check("profile.reject.disk_swap_" + name, True)
+
+    sample_cfg = """
+menuentry 'Arch Linux' --class arch --id gnu-linux {
+\tlinux /boot/vmlinuz-linux root=UUID=abc rw quiet
+}
+submenu 'Advanced options' {
+menuentry 'Arch Linux, with Linux linux' --class arch --id gnu-linux-advanced {
+\tlinux /boot/vmlinuz-linux root=UUID=abc rw ttm.pages_limit=2097152
+}
+}
+"""
+    entries = status_mod.parse_grub_entries(sample_cfg)
+    params = status_mod.entry_params(entries[-1]) if entries else {}
+    check("grub.parse", len(entries) == 2 and params.get("ttm.pages_limit") == "2097152")
+
+    builtin = status_mod.load_builtin_profiles(paths)
+    if not builtin:
+        helper_path = os.path.abspath(__file__)
+        helper_dir = os.path.dirname(helper_path)
+        for fallback in (
+            os.path.join(os.path.dirname(helper_dir), "profiles"),
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(helper_path))), "share", "couch250", "profiles"),
+        ):
+            if os.path.isdir(fallback):
+                paths.builtin_profiles_dir = fallback
+                builtin = status_mod.load_builtin_profiles(paths)
+                if builtin:
+                    break
+    check(
+        "profiles.builtin_present",
+        all(pid in builtin for pid in profiles_mod.BUILTIN_IDS),
+        ", ".join(pid for pid in profiles_mod.BUILTIN_IDS if pid not in builtin),
+    )
+
+    try:
+        status_mod.collect_live(paths)
+        check("status.collect", True)
+    except Exception as exc:  # noqa: BLE001
+        check("status.collect", False, str(exc))
+
+    if failures:
+        print("selftest: %d check(s) failed" % failures)
+        return 1
+    print("selftest: all checks passed")
+    return 0
+
+
+KYTY_SESSION_UNIT = "kyty-game@%s.service"
+KYTY_TARGET = "/run/kyty-game/target"
+
+
+def _session_user(require_privileged: bool = True) -> str:
+    uid = os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")
+    if uid is None:
+        if require_privileged:
+            raise HelperError("session commands must run through pkexec")
+        return pwd.getpwuid(os.getuid()).pw_name
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, ValueError) as exc:
+        raise HelperError("unknown caller uid %s" % uid) from exc
+
+
+def command_session(args: List[str]) -> int:
+    if not args:
+        raise HelperError("session requires start, stop or status")
+    action = args[0]
+    if action == "start":
+        require_root()
+        if len(args) != 3:
+            raise HelperError("session start requires <title id> <game folder>")
+        title, game_dir = args[1], args[2]
+        if not re.fullmatch(r"[A-Z0-9]{9}", title):
+            raise HelperError("invalid title id %r" % title)
+        if "\n" in game_dir or "\r" in game_dir:
+            raise HelperError("invalid game folder")
+        if not os.path.isabs(game_dir):
+            raise HelperError("game folder %r is not an absolute path" % game_dir)
+        if os.path.isdir(game_dir):
+            if not os.path.isfile(os.path.join(game_dir, "eboot.bin")):
+                raise HelperError("%s has no eboot.bin" % game_dir)
+        elif not (os.path.isfile(game_dir) and game_dir.lower().endswith(".zar")):
+            raise HelperError("game folder %r is not a directory or .zar archive" % game_dir)
+        user = _session_user()
+        os.makedirs(os.path.dirname(KYTY_TARGET), mode=0o755, exist_ok=True)
+        write_atomic(KYTY_TARGET, ("%s\n%s\n" % (title, game_dir)).encode(), 0o644)
+        run([SYSTEMCTL_BIN, "--no-block", "start", KYTY_SESSION_UNIT % user])
+        return 0
+    if action == "stop":
+        require_root()
+        user = _session_user()
+        run([SYSTEMCTL_BIN, "stop", KYTY_SESSION_UNIT % user], check=False)
+        return 0
+    if action == "status":
+        user = _session_user(require_privileged=False)
+        result = run(
+            [SYSTEMCTL_BIN, "is-active", KYTY_SESSION_UNIT % user], check=False
+        )
+        text = (result.stdout or "").strip()
+        if text:
+            sys.stdout.write(text + "\n")
+        return 0 if result.returncode == 0 else 3
+    raise HelperError("unknown session action %r" % action)
+
+
+def command_status(args: List[str]) -> int:
+    paths = status_mod.Paths.default()
+    as_json = "--json" in args
+    status = status_mod.gather_status(paths)
+    if as_json:
+        print(json.dumps(status, indent=2, sort_keys=True))
+    else:
+        print(status_mod.status_text(status))
+    return 0
+
+
+def command_list_profiles(args: List[str]) -> int:
+    paths = status_mod.Paths.default()
+    as_json = "--json" in args
+    profiles = status_mod.load_all_profiles(paths)
+    payload = []
+    for profile_id in sorted(profiles):
+        profile = profiles[profile_id]
+        payload.append(
+            {
+                "id": profile.id,
+                "label": profile.label,
+                "description": profile.description,
+                "builtin": profile.is_builtin,
+                "uma_mb": profile.uma_mb,
+                "kernel_params": profile.kernel_params,
+                "zram": profile.zram,
+                "zswap": profile.zswap,
+                "disk_swap": profile.disk_swap,
+                "swappiness": profile.swappiness,
+                "compaction_proactiveness": profile.compaction_proactiveness,
+                "watermark_scale_factor": profile.watermark_scale_factor,
+                "summary": profile.summary(),
+            }
+        )
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        for item in payload:
+            print("%-10s %-22s %s" % (item["id"], item["label"], item["summary"]))
+    return 0
+
+
+def usage() -> None:
+    sys.stderr.write(
+        "usage: couch250-helper <command>\n"
+        "\n"
+        "  status [--json]                     show the current memory state\n"
+        "  list-profiles [--json]              list built-in and custom profiles\n"
+        "  selftest                            run internal consistency checks\n"
+        "  apply <id> [--reboot] [--force] [--reapply]\n"
+        "  restore [--reboot]\n"
+        "  install-profile [--replace]         read a profile from stdin\n"
+        "  delete-profile <id>\n"
+        "  reboot\n"
+        "  poweroff\n"
+        "  session start <title id> <folder> | stop | status\n"
+    )
+
+
+def main(argv: List[str]) -> int:
+    if not argv:
+        usage()
+        return 2
+    command = argv[0]
+    rest = argv[1:]
+    try:
+        if command == "status":
+            return command_status(rest)
+        if command == "list-profiles":
+            return command_list_profiles(rest)
+        if command == "selftest":
+            return selftest()
+        if command == "apply":
+            if not rest:
+                sys.stderr.write("apply requires a profile id\n")
+                return 2
+            profile_id = rest[0]
+            flags = set(rest[1:])
+            unknown = flags - {"--reboot", "--force", "--reapply"}
+            if unknown:
+                sys.stderr.write("unknown option(s): %s\n" % ", ".join(sorted(unknown)))
+                return 2
+            return apply_profile(
+                profile_id,
+                reboot="--reboot" in flags,
+                force="--force" in flags,
+                reapply="--reapply" in flags,
+            )
+        if command == "restore":
+            flags = set(rest)
+            unknown = flags - {"--reboot"}
+            if unknown:
+                sys.stderr.write("unknown option(s): %s\n" % ", ".join(sorted(unknown)))
+                return 2
+            return restore_backup(reboot="--reboot" in flags)
+        if command == "install-profile":
+            flags = set(rest)
+            unknown = flags - {"--replace"}
+            if unknown:
+                sys.stderr.write("unknown option(s): %s\n" % ", ".join(sorted(unknown)))
+                return 2
+            return install_profile(replace="--replace" in flags)
+        if command == "delete-profile":
+            if len(rest) != 1:
+                sys.stderr.write("delete-profile requires exactly one profile id\n")
+                return 2
+            return delete_profile(rest[0])
+        if command == "reboot":
+            return reboot_system()
+        if command == "poweroff":
+            return poweroff_system()
+        if command == "session":
+            return command_session(rest)
+    except HelperError as exc:
+        log(str(exc))
+        sys.stderr.write("couch250: %s\n" % exc)
+        return 1
+    except profiles_mod.ProfileError as exc:
+        sys.stderr.write("couch250: %s\n" % exc)
+        return 1
+    sys.stderr.write("couch250: unknown command '%s'\n" % command)
+    usage()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

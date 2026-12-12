@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Couch 250
+GenericName=Memory Profile Switcher
+Comment=Switch AMD BC-250 memory profiles (UMA, TTM, zram, swappiness)
+Exec=couch250
+TryExec=couch250
+Icon=couch250
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=memory;uma;vram;ttm;zram;bc250;amd;
+StartupNotify=true

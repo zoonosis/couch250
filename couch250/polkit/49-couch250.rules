@@ -1,0 +1,7 @@
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/lib/couch250/couch250-helper" &&
+        subject.isInGroup("couch250") && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

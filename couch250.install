@@ -1,0 +1,85 @@
+_migrate_from_bc250_memory() {
+    # rename-migration: one-time migration from the bc250-memory package name.
+    # Every step only acts when the old state exists, so this is idempotent.
+
+    # Runtime state must move before tmpfiles creates the new directory.
+    if [ -d /var/lib/bc250-memory ] && [ ! -e /var/lib/couch250 ]; then
+        mv /var/lib/bc250-memory /var/lib/couch250
+    fi
+    if [ -d /var/lib/couch250 ]; then
+        grep -rlI 'bc250-memory' /var/lib/couch250 2>/dev/null | while read -r file; do
+            sed -i 's/bc250-memory/couch250/g' "$file"
+        done
+    fi
+    if [ -d /etc/bc250-memory ] && [ ! -e /etc/couch250 ]; then
+        mv /etc/bc250-memory /etc/couch250
+    fi
+
+    # The old fallback sysctl unit is regenerated under the new name.
+    if [ -e /etc/systemd/system/bc250-memory-sysctl.service ]; then
+        systemctl disable --now bc250-memory-sysctl.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/bc250-memory-sysctl.service
+    fi
+
+    # Rename the managed drop-ins so the helper recognises them as its own.
+    for dir in /etc/default/grub.d /etc/systemd/zram-generator.conf.d \
+               /etc/sysctl.d /etc/udev/rules.d /etc/systemd/system; do
+        for old in "$dir"/*bc250-memory*; do
+            [ -e "$old" ] || continue
+            new="$dir/$(basename "$old" | sed 's/bc250-memory/couch250/')"
+            [ -e "$new" ] || mv "$old" "$new"
+        done
+    done
+
+    # Rename the disk-swap markers in fstab.
+    if grep -q 'bc250-memory disk swap' /etc/fstab 2>/dev/null; then
+        sed -i 's/# BEGIN bc250-memory disk swap/# BEGIN couch250 disk swap/; s/# END bc250-memory disk swap/# END couch250 disk swap/' /etc/fstab
+    fi
+
+    # Carry existing group members over to the new group.
+    if getent group bc250-memory >/dev/null 2>&1; then
+        for user in $(getent group bc250-memory | cut -d: -f4 | tr ',' ' '); do
+            usermod -aG couch250 "$user" 2>/dev/null || true
+        done
+    fi
+}
+
+post_install() {
+    systemd-sysusers
+    _migrate_from_bc250_memory
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/couch250.conf
+    systemctl daemon-reload || true
+    echo "couch250: add yourself to the helper group with:"
+    echo "  sudo usermod -aG couch250 \$USER"
+    echo "then log out and back in so the group takes effect."
+    if getent group bc250-memory >/dev/null 2>&1; then
+        echo "The old group bc250-memory still exists; after re-login remove it with:"
+        echo "  sudo groupdel bc250-memory"
+    fi
+    if [ -e /etc/default/grub.d/90-couch250.cfg ]; then
+        echo "couch250: re-apply the active profile to regenerate grub.cfg:"
+        echo "  sudo couch250-ctl apply ps5 --reapply"
+    fi
+}
+
+post_upgrade() {
+    systemd-sysusers
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/couch250.conf
+    systemctl daemon-reload || true
+}
+
+pre_remove() {
+    systemctl disable --now couch250-sysctl.service >/dev/null 2>&1 || true
+    systemctl stop 'kyty-game@*.service' >/dev/null 2>&1 || true
+    rm -rf /run/kyty-game
+}
+
+post_remove() {
+    echo "couch250 removed."
+    echo "Runtime data that was NOT deleted:"
+    echo "  /etc/couch250/profiles.d/   (custom profiles)"
+    echo "  /var/lib/couch250/state.json (applied profile state)"
+    echo "  /var/lib/couch250/backups/  (profile backups)"
+    echo "Remove them manually with:"
+    echo "  sudo rm -rf /etc/couch250 /var/lib/couch250"
+}

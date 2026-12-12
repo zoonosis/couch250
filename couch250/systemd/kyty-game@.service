@@ -1,0 +1,20 @@
+[Unit]
+Description=KytyPS5 gaming session for %i
+Conflicts=display-manager.service
+After=display-manager.service systemd-user-sessions.service
+
+[Service]
+Type=simple
+User=%i
+PAMName=login
+WorkingDirectory=~
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+ExecStartPre=+/usr/bin/chvt 7
+ExecStart=/usr/lib/couch250/kyty-couch.sh
+ExecStopPost=+/usr/lib/couch250/kyty-session-return.sh %i

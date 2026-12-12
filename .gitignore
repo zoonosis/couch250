@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Build artifacts (makepkg)
+pkg/
+src/
+*.pkg.tar.zst
+*.pkg.tar.xz
+
+# Local machine snapshot (contains username, home path and root UUID)
+tests/
+
+# Local backups and archive copies
+backup/
+*.bak
+*.bak-*
+*.orig
+
+# Editors and OS cruft
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Logs
+*.log
+
+# Secrets - never commit
+.env
+.env.*
+*.pem
+*.key

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Couch 250 return
+Comment=Reopens Couch 250 after a Kyty gaming session
+Exec=/usr/lib/couch250/kyty-return-check.sh
+Terminal=false
+NoDisplay=true

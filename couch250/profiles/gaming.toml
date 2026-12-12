@@ -1,0 +1,12 @@
+id = "gaming"
+label = "Gaming / desktop"
+description = "8 GB UMA, zram sized to RAM, normal swappiness. The safe default for games and daily use."
+uma_mb = 8192
+swappiness = 150
+compaction_proactiveness = 0
+watermark_scale_factor = 10
+
+[kernel_params]
+
+[zram]
+mode = "ram"

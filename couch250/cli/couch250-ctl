@@ -1,0 +1,338 @@
+#!/usr/bin/python3
+"""couch250 command line interface.
+
+Unprivileged commands run directly; privileged commands are dispatched through
+``pkexec`` so the polkit rules decide whether a password is required.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from typing import List, Optional
+
+LIB_DIR = "/usr/lib/couch250"
+HELPER = "/usr/lib/couch250/couch250-helper"
+
+if not os.path.isdir(os.path.join(LIB_DIR, "common")):
+    LIB_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    HELPER = os.path.join(LIB_DIR, "helper", "couch250-helper")
+
+sys.path.insert(0, LIB_DIR)
+
+import common  # noqa: E402
+
+PKEXEC = shutil.which("pkexec") or "/usr/bin/pkexec"
+
+EXIT_AUTH_CANCELLED = 126
+EXIT_AUTH_FAILED = 127
+
+
+def usage() -> None:
+    sys.stderr.write(
+        "usage: couch250-ctl <command> [options]\n"
+        "\n"
+        "  status [--json]                        show the current memory state\n"
+        "  list-profiles [--json]                 list built-in and custom profiles\n"
+        "  selftest                               run internal consistency checks\n"
+        "  apply <id> [--reboot] [--force] [--reapply]\n"
+        "                                         switch to a profile (needs polkit auth)\n"
+        "                                         (profiles may toggle zram/zswap and a disk swapfile)\n"
+        "  restore [--reboot]                     restore the last backup\n"
+        "  install-profile [--replace] [<file>|-] install a custom profile from a file\n"
+        "  delete-profile <id>                    delete a custom profile\n"
+        "  reboot                                 reboot the system\n"
+        "  poweroff                               power off the system\n"
+        "  session start <title id> <folder>      start a Kyty gaming session\n"
+        "  session stop                           stop the running gaming session\n"
+        "  session status                         show whether the gaming session is active\n"
+        "  adopt-chord                            point the Share+Options chord at this app\n"
+        "  release-chord                          restore the original chord target\n"
+    )
+
+
+def run_local(command: List[str]) -> int:
+    if not os.path.isfile(HELPER):
+        sys.stderr.write("couch250-ctl: helper not found at %s\n" % HELPER)
+        return 1
+    try:
+        result = subprocess.run([HELPER] + command, check=False)
+    except OSError as exc:
+        sys.stderr.write("couch250-ctl: %s\n" % exc)
+        return 1
+    return result.returncode
+
+
+def run_privileged(command: List[str], stdin_data: Optional[bytes] = None) -> int:
+    cmd = [PKEXEC, HELPER] + command
+    try:
+        if stdin_data is None:
+            result = subprocess.run(cmd, check=False)
+        else:
+            result = subprocess.run(cmd, input=stdin_data, check=False)
+    except OSError as exc:
+        sys.stderr.write("couch250-ctl: %s\n" % exc)
+        return 1
+    return result.returncode
+
+
+def chord_paths() -> dict:
+    common.migrate_user_config()
+    home = os.path.expanduser("~")
+    config_dir = os.path.join(home, ".config", "couch250")
+    return {
+        "config_dir": config_dir,
+        "target_file": os.path.join(config_dir, "chord-target"),
+        "launcher": os.path.join(config_dir, "chord-launcher"),
+        "daemon": os.path.join(home, ".local", "bin", "dualsense-chord-daemon"),
+        "backup_dir": os.path.join(config_dir, "chord-backup"),
+        "menu_launcher": os.path.join(home, ".local", "bin", "dualsense-menu-launcher"),
+    }
+
+
+def chord_preflight() -> int:
+    if run_local(["selftest"]) != 0:
+        sys.stderr.write("couch250-ctl: selftest failed, refusing to touch the chord\n")
+        return 1
+    if not os.path.isfile("/usr/share/applications/couch250.desktop"):
+        sys.stderr.write("couch250-ctl: desktop entry missing, refusing to touch the chord\n")
+        return 1
+    if not os.path.isfile(HELPER):
+        sys.stderr.write("couch250-ctl: helper missing, refusing to touch the chord\n")
+        return 1
+    return 0
+
+
+def adopt_chord() -> int:
+    paths = chord_paths()
+    if not os.path.isfile(paths["daemon"]):
+        sys.stderr.write("couch250-ctl: %s not found\n" % paths["daemon"])
+        return 1
+    if chord_preflight() != 0:
+        return 1
+
+    os.makedirs(paths["config_dir"], exist_ok=True)
+    os.makedirs(paths["backup_dir"], exist_ok=True)
+
+    with open(paths["daemon"], "r", encoding="utf-8") as handle:
+        daemon_text = handle.read()
+    launcher = paths["launcher"]
+    menu = paths["menu_launcher"]
+    already_app = launcher in daemon_text
+    has_original = menu in daemon_text
+    if not already_app and not has_original:
+        sys.stderr.write(
+            "couch250-ctl: could not find a known launcher path in %s; not modifying it\n"
+            % paths["daemon"]
+        )
+        return 1
+
+    backup = None
+    if has_original:
+        stamp = subprocess.run(
+            ["date", "+%Y%m%d-%H%M%S"], capture_output=True, text=True, check=False
+        ).stdout.strip()
+        backup = os.path.join(paths["backup_dir"], stamp)
+        os.makedirs(backup, exist_ok=True)
+        for key in ("daemon", "menu_launcher"):
+            source = paths[key]
+            if os.path.isfile(source):
+                shutil.copy2(source, os.path.join(backup, os.path.basename(source)))
+
+    launcher_body = (
+        "#!/usr/bin/env bash\n"
+        "set -u\n"
+        "exec /usr/bin/couch250 --show --page=launch\n"
+    )
+    with open(launcher, "w", encoding="utf-8") as handle:
+        handle.write(launcher_body)
+    os.chmod(launcher, 0o755)
+    if os.path.exists(paths["target_file"]):
+        os.unlink(paths["target_file"])
+
+    if has_original:
+        with open(paths["daemon"], "w", encoding="utf-8") as handle:
+            handle.write(daemon_text.replace(menu, launcher))
+        os.chmod(paths["daemon"], 0o755)
+
+    subprocess.run(
+        ["systemctl", "--user", "restart", "dualsense-chord.service"], check=False
+    )
+    if backup is not None:
+        print("chord target set to Couch 250 (backup: %s)" % backup)
+    else:
+        print("chord target already set to Couch 250")
+    return 0
+
+def release_chord() -> int:
+    paths = chord_paths()
+    if not os.path.isfile(paths["daemon"]):
+        sys.stderr.write("couch250-ctl: %s not found\n" % paths["daemon"])
+        return 1
+    backups = []
+    if os.path.isdir(paths["backup_dir"]):
+        backups = sorted(os.listdir(paths["backup_dir"]))
+    if not backups:
+        sys.stderr.write("couch250-ctl: no chord backup found\n")
+        return 1
+
+    chosen = None
+    fallback = None
+    for name in reversed(backups):
+        latest = os.path.join(paths["backup_dir"], name)
+        daemon_backup = os.path.join(latest, "dualsense-chord-daemon")
+        if not os.path.isfile(daemon_backup):
+            continue
+        try:
+            with open(daemon_backup, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        if "chord-launcher" in text:
+            continue
+        if paths["menu_launcher"] in text:
+            chosen = latest
+            break
+        if fallback is None:
+            fallback = latest
+    if chosen is None:
+        chosen = fallback
+    if chosen is None:
+        sys.stderr.write("couch250-ctl: no clean chord backup found\n")
+        return 1
+
+    daemon_backup = os.path.join(chosen, "dualsense-chord-daemon")
+    shutil.copy2(daemon_backup, paths["daemon"])
+    os.chmod(paths["daemon"], 0o755)
+    if os.path.exists(paths["launcher"]):
+        os.unlink(paths["launcher"])
+    if os.path.exists(paths["target_file"]):
+        os.unlink(paths["target_file"])
+    subprocess.run(
+        ["systemctl", "--user", "restart", "dualsense-chord.service"], check=False
+    )
+    print("chord released; original daemon restored from %s" % chosen)
+    return 0
+
+def main(argv: List[str]) -> int:
+    if not argv:
+        usage()
+        return 2
+    command = argv[0]
+    rest = argv[1:]
+
+    if command in ("status", "list-profiles", "selftest"):
+        if any(arg not in ("--json",) for arg in rest):
+            sys.stderr.write("couch250-ctl: unknown option(s)\n")
+            usage()
+            return 2
+        if command == "selftest" and rest:
+            sys.stderr.write("couch250-ctl: selftest takes no options\n")
+            return 2
+        return run_local([command] + rest)
+
+    if command == "apply":
+        if not rest:
+            sys.stderr.write("couch250-ctl: apply requires a profile id\n")
+            return 2
+        profile_id = rest[0]
+        flags = rest[1:]
+        allowed = {"--reboot", "--force", "--reapply"}
+        if any(flag not in allowed for flag in flags):
+            sys.stderr.write("couch250-ctl: unknown option(s)\n")
+            usage()
+            return 2
+        return run_privileged(["apply", profile_id] + flags)
+
+    if command == "restore":
+        if any(flag not in ("--reboot",) for flag in rest):
+            sys.stderr.write("couch250-ctl: unknown option(s)\n")
+            usage()
+            return 2
+        return run_privileged(["restore"] + rest)
+
+    if command == "install-profile":
+        replace = False
+        source: Optional[str] = None
+        for arg in rest:
+            if arg == "--replace":
+                replace = True
+            elif arg.startswith("-"):
+                sys.stderr.write("couch250-ctl: unknown option '%s'\n" % arg)
+                usage()
+                return 2
+            elif source is None:
+                source = arg
+            else:
+                sys.stderr.write("couch250-ctl: too many arguments\n")
+                usage()
+                return 2
+        data: Optional[bytes] = None
+        if source not in (None, "-"):
+            try:
+                with open(source, "rb") as handle:
+                    data = handle.read()
+            except OSError as exc:
+                sys.stderr.write("couch250-ctl: %s\n" % exc)
+                return 1
+        cmd = ["install-profile"] + (["--replace"] if replace else [])
+        if data is None:
+            return run_privileged(cmd)
+        return run_privileged(cmd, stdin_data=data)
+
+    if command == "delete-profile":
+        if len(rest) != 1:
+            sys.stderr.write("couch250-ctl: delete-profile requires exactly one profile id\n")
+            return 2
+        return run_privileged(["delete-profile", rest[0]])
+
+    if command == "reboot":
+        return run_privileged(["reboot"])
+
+    if command == "poweroff":
+        return run_privileged(["poweroff"])
+
+    if command == "adopt-chord":
+        if rest:
+            sys.stderr.write("couch250-ctl: unknown option '%s'\n" % rest[0])
+            usage()
+            return 2
+        return adopt_chord()
+
+    if command == "release-chord":
+        if rest:
+            sys.stderr.write("couch250-ctl: release-chord takes no options\n")
+            return 2
+        return release_chord()
+
+    if command == "session":
+        if not rest:
+            sys.stderr.write("couch250-ctl: session requires start, stop or status\n")
+            return 2
+        action = rest[0]
+        if action == "start":
+            if len(rest) != 3:
+                sys.stderr.write("couch250-ctl: session start requires <title id> <folder>\n")
+                return 2
+            return run_privileged(["session", "start", rest[1], rest[2]])
+        if action == "stop":
+            if len(rest) != 1:
+                sys.stderr.write("couch250-ctl: session stop takes no options\n")
+                return 2
+            return run_privileged(["session", "stop"])
+        if action == "status":
+            if len(rest) != 1:
+                sys.stderr.write("couch250-ctl: session status takes no options\n")
+                return 2
+            return run_local(["session", "status"])
+        sys.stderr.write("couch250-ctl: unknown session action '%s'\n" % action)
+        return 2
+
+    sys.stderr.write("couch250-ctl: unknown command '%s'\n" % command)
+    usage()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

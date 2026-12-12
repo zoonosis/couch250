@@ -1,0 +1,29 @@
+id = "ps5"
+label = "PS5 / Kyty"
+description = "512 MB UMA with a 14 GiB GTT window and native PS5 GPU scheduling for Kyty PS5 native; no zram, zswap-backed pressure handling with the shrinker off."
+uma_mb = 512
+swappiness = 100
+compaction_proactiveness = 100
+watermark_scale_factor = 10
+
+[kernel_params]
+"ttm.pages_limit" = 3670016
+"ttm.page_pool_size" = 3670016
+"amdgpu.sched_policy" = 2
+"amdgpu.vm_update_mode" = 0
+"amdgpu.cwsr_enable" = 0
+"amdgpu.bc250_gfx_eop_events" = 2
+"amdgpu.bc250_cc_write_mode" = 3
+
+[zram]
+mode = "none"
+
+[disk_swap]
+enabled = true
+size_mb = 16384
+
+[zswap]
+enabled = 1
+compressor = "zstd"
+max_pool_percent = 25
+shrinker_enabled = 0

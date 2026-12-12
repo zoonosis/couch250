@@ -1,0 +1,16 @@
+id = "lichii"
+label = "Switch 2 / Lichii"
+description = "512 MB UMA with a 12 GiB GTT window for the Switch 2 emulator, low swappiness so the guest keeps its RAM."
+uma_mb = 512
+swappiness = 10
+compaction_proactiveness = 100
+watermark_scale_factor = 1000
+
+[kernel_params]
+"ttm.pages_limit" = 3145728
+"ttm.page_pool_size" = 3145728
+
+[zram]
+mode = "percent"
+percent = 75
+cap_mb = 16384
