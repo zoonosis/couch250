@@ -81,7 +81,7 @@ sudo pacman -Syu           # updates from now on
 ### From source
 
 ```sh
-git clone <this repository> couch250
+git clone https://github.com/zoonosis/couch250.git couch250
 cd couch250
 makepkg -si
 ```

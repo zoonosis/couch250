@@ -1,4 +1,4 @@
-# Maintainer: BC-250 community <bc250@example.invalid>
+# Maintainer: zoonosis <zoonosis@users.noreply.github.com>
 pkgname=couch250
 pkgver=0.2.0
 pkgrel=1
