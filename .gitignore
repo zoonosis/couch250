@@ -11,7 +11,7 @@ src/
 *.pkg.tar.xz
 
 # Local machine snapshot (contains username, home path and root UUID)
-tests/
+tests/rename_baseline.json
 
 # Local backups and archive copies
 backup/
