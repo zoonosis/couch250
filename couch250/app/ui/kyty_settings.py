@@ -9,19 +9,24 @@ import subprocess
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFontMetrics
 from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QPlainTextEdit,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from .components import label
 from .widgets import button
-from .. import kyty_games
+from .. import cheats, kyty_games
 
 CHOICES = {
     "upscaler": (
@@ -187,13 +192,19 @@ class GameSettingsDialog(QDialog):
     """Edit the per-game settings couch250 writes before a session."""
 
     def __init__(
-        self, title_id: str, game_name: str, parent: Optional[QWidget] = None
+        self,
+        title_id: str,
+        game_name: str,
+        parent: Optional[QWidget] = None,
+        game_version: str = "",
     ) -> None:
         super().__init__(parent)
         self.title_id = title_id
         self.game_name = game_name
+        self.game_version = game_version
         self._saved = False
         self._combos: Dict[str, QComboBox] = {}
+        self._cheat_boxes: Dict[int, QCheckBox] = {}
 
         self.setWindowTitle("Settings for %s" % game_name)
         self.setMinimumWidth(640)
@@ -223,6 +234,8 @@ class GameSettingsDialog(QDialog):
         for key in ROW_ORDER:
             if key in CHOICES:
                 self._add_combo_row(layout, key)
+
+        self._add_cheats_section(layout)
 
         extra_title = label("Extra environment (one NAME=value per line)", "secondary")
         extra_title.setToolTip(
@@ -304,6 +317,145 @@ class GameSettingsDialog(QDialog):
         layout.addLayout(row)
         self._combos[key] = combo
 
+    def _add_cheats_section(self, layout: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        heading = label("Cheats", "secondary")
+        row.addWidget(heading)
+        self.cheat_status = label("", "secondary")
+        self.cheat_status.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        row.addWidget(self.cheat_status)
+        row.addStretch(1)
+        self.cheat_download = button("Download cheats", "ghost")
+        self.cheat_download.setToolTip(
+            "Fetch this game's cheat file from the KytyPS5 cheat catalog and "
+            "save it as Kyty's patch file for the title."
+        )
+        self.cheat_download.clicked.connect(self._download_cheats)
+        row.addWidget(self.cheat_download)
+        self.cheat_open = button("Open file", "ghost")
+        self.cheat_open.setToolTip(
+            "Use a cheat JSON you already have (the Kyty app's cheats are in "
+            "its _Patches folder)."
+        )
+        self.cheat_open.clicked.connect(self._open_cheat_file)
+        row.addWidget(self.cheat_open)
+        layout.addLayout(row)
+        self.cheat_combo = QComboBox()
+        self.cheat_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cheat_combo.setMinimumContentsLength(20)
+        self.cheat_combo.setVisible(False)
+        layout.addWidget(self.cheat_combo)
+        self.cheat_list = QWidget()
+        self.cheat_list_layout = QVBoxLayout(self.cheat_list)
+        self.cheat_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.cheat_list_layout.setSpacing(4)
+        layout.addWidget(self.cheat_list)
+        self._refresh_cheats()
+
+    def _refresh_cheats(self) -> None:
+        while self.cheat_list_layout.count():
+            item = self.cheat_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._cheat_boxes = {}
+        data = cheats.load(self.title_id)
+        if data is None:
+            self.cheat_status.setText("no cheat file yet")
+            self.cheat_status.setToolTip(
+                "Download a cheat file to choose its cheats."
+            )
+            return
+        mods = data.get("mods", [])
+        on = sum(1 for mod in mods if mod.get("enabled"))
+        self.cheat_status.setText(
+            "%s (%s): %d cheat(s), %d on"
+            % (
+                data.get("name") or self.title_id,
+                data.get("version") or "?",
+                len(mods),
+                on,
+            )
+        )
+        self.cheat_status.setToolTip("Changes apply on the next game start.")
+        metrics = QFontMetrics(self.font())
+        for index, mod in enumerate(mods):
+            name = str(mod.get("name"))
+            box = QCheckBox(
+                metrics.elidedText(name, Qt.TextElideMode.ElideRight, 520)
+            )
+            box.setToolTip(name)
+            box.setChecked(bool(mod.get("enabled")))
+            self.cheat_list_layout.addWidget(box)
+            self._cheat_boxes[index] = box
+
+    def _catalog_entry(self) -> Optional[dict]:
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.cheat_status.setText("Loading the cheat catalog...")
+        QApplication.processEvents()
+        try:
+            entries = cheats.available(self.title_id)
+        except cheats.CheatError as exc:
+            self.cheat_status.setText(str(exc))
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not entries:
+            self.cheat_status.setText(
+                "no cheats found - open a cheat file you have"
+            )
+            return None
+        self.cheat_combo.clear()
+        for entry in entries:
+            self.cheat_combo.addItem(
+                "%s - %s"
+                % (
+                    entry.get("version") or "?",
+                    entry.get("title") or entry.get("path"),
+                ),
+                entry,
+            )
+        self.cheat_combo.setCurrentIndex(cheats.pick(entries, self.game_version))
+        self.cheat_combo.setVisible(len(entries) > 1)
+        return self.cheat_combo.currentData()
+
+    def _download_cheats(self) -> None:
+        entry = self.cheat_combo.currentData()
+        if entry is None:
+            entry = self._catalog_entry()
+            if entry is None:
+                return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            cheats.download(self.title_id, entry)
+        except cheats.CheatError as exc:
+            self.cheat_status.setText(str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._refresh_cheats()
+
+    def _open_cheat_file(self) -> None:
+        start = cheats.local_cheats_dir()
+        if not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open cheat file", start, "Cheat files (*.json)"
+        )
+        if not path:
+            return
+        try:
+            cheats.import_file(self.title_id, path)
+        except cheats.CheatError as exc:
+            self.cheat_status.setText(str(exc))
+            return
+        self._refresh_cheats()
+
     # ------------------------------------------------------------------
     # Data flow
     # ------------------------------------------------------------------
@@ -340,6 +492,18 @@ class GameSettingsDialog(QDialog):
             self._show_errors(errors)
             return False
         kyty_games.save(self.title_id, settings)
+        if self._cheat_boxes:
+            try:
+                cheats.set_enabled(
+                    self.title_id,
+                    {
+                        index: box.isChecked()
+                        for index, box in self._cheat_boxes.items()
+                    },
+                )
+            except cheats.CheatError as exc:
+                self._show_errors([str(exc)])
+                return False
         self._saved = True
         self.accept()
         return True
@@ -379,6 +543,10 @@ class GameSettingsDialog(QDialog):
 
     def focus_groups(self) -> List[List[QWidget]]:
         groups: List[List[QWidget]] = [[self._combos[key]] for key in ROW_ORDER]
+        groups.append([self.cheat_download, self.cheat_open])
+        groups.append([self.cheat_combo])
+        for index in sorted(self._cheat_boxes):
+            groups.append([self._cheat_boxes[index]])
         groups.append([self.env_edit])
         groups.append([self.import_button, self.open_button])
         groups.append([self.cancel_button, self.save_button])

@@ -44,6 +44,7 @@ class Game:
     folder: str
     zar: bool = False
     cover: Optional[bytes] = None
+    version: str = ""
 
 
 def _title_name(data: Optional[dict], title_id: str) -> str:
@@ -85,6 +86,12 @@ def _param_json(path: Path) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
+def _param_version(data: Optional[dict]) -> str:
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("contentVersion", ""))
+
+
 def _folder_cover(entry: Path) -> Optional[bytes]:
     for name in COVER_NAMES:
         try:
@@ -108,6 +115,7 @@ def _folder_game(entry: Path) -> Optional[Game]:
         _title_name(data, title_id),
         str(entry),
         cover=_folder_cover(entry),
+        version=_param_version(data),
     )
 
 
@@ -122,7 +130,14 @@ def _zar_game(entry: Path) -> Optional[Game]:
     title_id = _title_id(zar_stem(str(entry)), data)
     if not title_id:
         return None
-    return Game(title_id, _title_name(data, title_id), str(entry), zar=True, cover=cover)
+    return Game(
+        title_id,
+        _title_name(data, title_id),
+        str(entry),
+        zar=True,
+        cover=cover,
+        version=_param_version(data),
+    )
 
 
 def discover_games(games_dir: str) -> List[Game]:
@@ -370,7 +385,9 @@ class GamePickerDialog(QDialog):
         self.accept()
 
     def _configure(self, game: Game) -> None:
-        dialog = GameSettingsDialog(game.title_id, game.name, self)
+        dialog = GameSettingsDialog(
+            game.title_id, game.name, self, game_version=game.version
+        )
         dialog.exec()
 
     def current_game(self) -> Optional[Game]:

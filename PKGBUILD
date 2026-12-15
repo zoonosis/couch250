@@ -1,11 +1,11 @@
 # Maintainer: zoonosis <zoonosis@users.noreply.github.com>
 pkgname=couch250
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Memory profile switcher and couch launcher for the AMD BC-250 (UMA, TTM, zram, swappiness)"
 arch=('x86_64')
 license=('MIT')
-depends=('python' 'python-pyqt6' 'python-evdev' 'polkit' 'grub' 'zram-generator')
+depends=('python' 'python-pyqt6' 'python-evdev' 'python-cryptography' 'polkit' 'grub' 'zram-generator')
 makedepends=()
 optdepends=('kytyps5-native-git: PS5 emulation in the gaming session'
             'gamescope: fullscreen gaming session')
@@ -31,6 +31,7 @@ package() {
     install -Dm644 "$startdir"/couch250/app/controller.py "${pkgdir}/usr/lib/couch250/app/controller.py"
     install -Dm644 "$startdir"/couch250/app/launchers.py "${pkgdir}/usr/lib/couch250/app/launchers.py"
     install -Dm644 "$startdir"/couch250/app/kyty_games.py "${pkgdir}/usr/lib/couch250/app/kyty_games.py"
+    install -Dm644 "$startdir"/couch250/app/cheats.py "${pkgdir}/usr/lib/couch250/app/cheats.py"
     install -Dm644 "$startdir"/couch250/app/zarfs.py "${pkgdir}/usr/lib/couch250/app/zarfs.py"
     install -Dm644 "$startdir"/couch250/app/helper_client.py "${pkgdir}/usr/lib/couch250/app/helper_client.py"
     install -Dm644 "$startdir"/couch250/app/settings.py "${pkgdir}/usr/lib/couch250/app/settings.py"

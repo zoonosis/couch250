@@ -20,7 +20,7 @@ from .ui.main_window import MainWindow
 from .ui.theme import apply_theme
 from .ui.widgets import app_icon
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 DESKTOP_FILE = "couch250"
 
 

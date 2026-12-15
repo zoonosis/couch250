@@ -1,5 +1,6 @@
 """Launch page, launcher process and chord-settings tests."""
 
+import json
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -764,6 +765,51 @@ def test_game_settings_dialog_fits_its_content(qt_app, tmp_path, monkeypatch):
     try:
         scroll = dialog.findChild(QScrollArea)
         assert dialog.height() >= scroll.widget().sizeHint().height()
+    finally:
+        dialog.close()
+
+
+def test_game_settings_dialog_fits_its_width(qt_app, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "KytyPS5-Native" / "patches" / "PPSA00000.json"
+    path.parent.mkdir(parents=True)
+    mods = [
+        {
+            "name": "A very long cheat name that would widen the dialog %d" % index,
+            "enabled": False,
+            "memory": [],
+        }
+        for index in range(11)
+    ]
+    path.write_text(
+        json.dumps(
+            {
+                "id": "PPSA00000",
+                "name": "A Long Game Name",
+                "version": "01.000.000",
+                "mods": mods,
+            }
+        ),
+        encoding="utf-8",
+    )
+    dialog = GameSettingsDialog("PPSA00000", "Test Game")
+    try:
+        dialog.cheat_combo.addItem("x" * 300)
+        dialog.cheat_combo.setVisible(True)
+        scroll = dialog.findChild(QScrollArea)
+        assert scroll.widget().sizeHint().width() <= dialog.width()
+    finally:
+        dialog.close()
+
+
+def test_game_settings_focus_order_follows_the_layout(qt_app, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    dialog = GameSettingsDialog("PPSA00000", "Test Game")
+    try:
+        flat = [widget for group in dialog.focus_groups() for widget in group]
+        assert flat.index(dialog.cheat_download) < flat.index(dialog.cheat_open)
+        assert flat.index(dialog.cheat_open) < flat.index(dialog.cheat_combo)
+        assert flat.index(dialog.cheat_combo) < flat.index(dialog.env_edit)
     finally:
         dialog.close()
 
