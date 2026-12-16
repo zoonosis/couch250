@@ -15,7 +15,7 @@ jobs:
           python-version: '3.12'
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip pytest
+          python -m pip install --upgrade pip pytest cryptography
       - name: Byte-compile
         run: python -m compileall -q couch250/app couch250/common couch250/helper
       - name: Unit tests
